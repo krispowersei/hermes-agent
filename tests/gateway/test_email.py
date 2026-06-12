@@ -1329,6 +1329,35 @@ class TestRawHeadersPassthrough(unittest.TestCase):
         self.assertEqual(results[0]["headers"]["List-Id"], "<announce.example.com>")
         self.assertEqual(results[0]["headers"]["From"], "user@test.com")
 
+    def test_duplicate_headers_keep_first_occurrence(self):
+        """The topmost (MTA-prepended, authoritative) Return-Path must win
+        over stale duplicates lower in the header block."""
+        adapter = self._make_adapter()
+
+        raw_email = MIMEText("Hello", "plain", "utf-8")
+        raw_email["Return-Path"] = "<>"
+        raw_email["From"] = "user@test.com"
+        raw_email["Subject"] = "Test"
+        raw_email["Message-ID"] = "<msg@test.com>"
+        raw_email["Return-Path"] = "<user@old-hop.example.com>"  # stale duplicate
+
+        mock_imap = MagicMock()
+
+        def uid_handler(command, *args):
+            if command == "search":
+                return ("OK", [b"1"])
+            if command == "fetch":
+                return ("OK", [(b"1", raw_email.as_bytes())])
+            return ("NO", [])
+
+        mock_imap.uid.side_effect = uid_handler
+
+        with patch("imaplib.IMAP4_SSL", return_value=mock_imap):
+            results = adapter._fetch_new_messages()
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["headers"]["Return-Path"], "<>")
+
     def test_dispatch_attaches_msg_data_as_raw_message(self):
         import asyncio
         adapter = self._make_adapter()

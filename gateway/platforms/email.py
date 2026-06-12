@@ -400,8 +400,14 @@ class EmailAdapter(BasePlatformAdapter):
                     subject = _decode_header_value(msg.get("Subject", "(no subject)"))
                     message_id = msg.get("Message-ID", "")
                     in_reply_to = msg.get("In-Reply-To", "")
-                    # Skip automated/noreply senders before any processing
-                    msg_headers = dict(msg.items())
+                    # Skip automated/noreply senders before any processing.
+                    # Keep the FIRST occurrence of duplicated headers: for
+                    # trace fields like Return-Path the receiving MTA
+                    # prepends the authoritative value, so last-wins dict()
+                    # semantics would surface a stale lower hop instead.
+                    msg_headers = {}
+                    for header_name, header_value in msg.items():
+                        msg_headers.setdefault(header_name, header_value)
                     if _is_automated_sender(sender_addr, msg_headers):
                         logger.debug("[Email] Skipping automated sender: %s", sender_addr)
                         continue
