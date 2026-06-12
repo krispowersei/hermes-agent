@@ -1282,5 +1282,84 @@ class TestAutoSubmittedHeader(unittest.TestCase):
             os.unlink(tmp_path)
 
 
+class TestRawHeadersPassthrough(unittest.TestCase):
+    """Inbound raw headers must reach plugins via MessageEvent.raw_message.
+
+    The adapter-level automated-mail filter covers common loop signals, but
+    plugins enforcing additional loop-guard rules (e.g. Return-Path, the
+    broader List-* family) need the original RFC 5322 headers.
+    """
+
+    def _make_adapter(self):
+        from gateway.config import PlatformConfig
+        with patch.dict(os.environ, {
+            "EMAIL_ADDRESS": "hermes@test.com",
+            "EMAIL_PASSWORD": "secret",
+            "EMAIL_IMAP_HOST": "imap.test.com",
+            "EMAIL_SMTP_HOST": "smtp.test.com",
+        }):
+            from gateway.platforms.email import EmailAdapter
+            adapter = EmailAdapter(PlatformConfig(enabled=True))
+        return adapter
+
+    def test_fetch_includes_raw_headers(self):
+        adapter = self._make_adapter()
+
+        raw_email = MIMEText("Hello", "plain", "utf-8")
+        raw_email["From"] = "user@test.com"
+        raw_email["Subject"] = "Test"
+        raw_email["Message-ID"] = "<msg@test.com>"
+        raw_email["List-Id"] = "<announce.example.com>"
+
+        mock_imap = MagicMock()
+
+        def uid_handler(command, *args):
+            if command == "search":
+                return ("OK", [b"1"])
+            if command == "fetch":
+                return ("OK", [(b"1", raw_email.as_bytes())])
+            return ("NO", [])
+
+        mock_imap.uid.side_effect = uid_handler
+
+        with patch("imaplib.IMAP4_SSL", return_value=mock_imap):
+            results = adapter._fetch_new_messages()
+
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["headers"]["List-Id"], "<announce.example.com>")
+        self.assertEqual(results[0]["headers"]["From"], "user@test.com")
+
+    def test_dispatch_attaches_msg_data_as_raw_message(self):
+        import asyncio
+        adapter = self._make_adapter()
+        captured_events = []
+
+        async def capture_handle(event):
+            captured_events.append(event)
+
+        adapter.handle_message = capture_handle
+
+        msg_data = {
+            "uid": b"7",
+            "sender_addr": "user@test.com",
+            "sender_name": "User",
+            "subject": "Re: hi",
+            "message_id": "<msg7@test.com>",
+            "in_reply_to": "",
+            "body": "Hello",
+            "attachments": [],
+            "date": "",
+            "headers": {"Return-Path": "<user@test.com>"},
+        }
+
+        asyncio.run(adapter._dispatch_message(msg_data))
+        self.assertEqual(len(captured_events), 1)
+        self.assertIs(captured_events[0].raw_message, msg_data)
+        self.assertEqual(
+            captured_events[0].raw_message["headers"]["Return-Path"],
+            "<user@test.com>",
+        )
+
+
 if __name__ == "__main__":
     unittest.main()

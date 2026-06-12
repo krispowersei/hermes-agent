@@ -418,6 +418,10 @@ class EmailAdapter(BasePlatformAdapter):
                         "body": body,
                         "attachments": attachments,
                         "date": msg.get("Date", ""),
+                        # Raw RFC 5322 headers so downstream consumers
+                        # (plugins) can apply loop-guard rules this filter
+                        # does not cover (e.g. Return-Path, List-Id).
+                        "headers": msg_headers,
                     })
             finally:
                 try:
@@ -491,6 +495,7 @@ class EmailAdapter(BasePlatformAdapter):
             text=text or "(empty email)",
             message_type=msg_type,
             source=source,
+            raw_message=msg_data,
             message_id=msg_data["message_id"],
             media_urls=media_urls,
             media_types=media_types,
