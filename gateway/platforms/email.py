@@ -522,7 +522,7 @@ class EmailAdapter(BasePlatformAdapter):
         try:
             loop = asyncio.get_running_loop()
             message_id = await loop.run_in_executor(
-                None, self._send_email, chat_id, content, reply_to
+                None, self._send_email, chat_id, content, reply_to, metadata
             )
             return SendResult(success=True, message_id=message_id)
         except Exception as e:
@@ -534,16 +534,20 @@ class EmailAdapter(BasePlatformAdapter):
         to_addr: str,
         body: str,
         reply_to_msg_id: Optional[str] = None,
+        metadata: Optional[Dict[str, Any]] = None,
     ) -> str:
         """Send an email via SMTP. Runs in executor thread."""
         msg = MIMEMultipart()
         msg["From"] = self._address
         msg["To"] = to_addr
 
-        # Thread context for reply
-        ctx = self._thread_context.get(to_addr, {})
-        subject = ctx.get("subject", "Hermes Agent")
-        if not subject.startswith("Re:"):
+        # metadata {"fresh": True} marks a standalone outbound (not a reply):
+        # the recipient's reply-thread context must not leak into the subject
+        # or the threading headers. metadata {"subject": ...} is used verbatim.
+        meta = metadata or {}
+        ctx = {} if meta.get("fresh") else self._thread_context.get(to_addr, {})
+        subject = meta.get("subject") or ctx.get("subject", "Hermes Agent")
+        if not meta.get("subject") and not subject.startswith("Re:"):
             subject = f"Re: {subject}"
         msg["Subject"] = subject
 

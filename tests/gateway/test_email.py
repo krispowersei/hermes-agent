@@ -606,6 +606,105 @@ class TestThreadContext(unittest.TestCase):
             self.assertIn("Date", send_call)
 
 
+class TestFreshSendMetadata(unittest.TestCase):
+    """metadata={"subject": ..., "fresh": True} marks a standalone outbound
+    (e.g. an intake Brief delivered to a third party): the explicit subject
+    is used verbatim and the recipient's reply-thread context never leaks
+    into the subject or the threading headers."""
+
+    def _make_adapter(self):
+        from gateway.config import PlatformConfig
+        with patch.dict(os.environ, {
+            "EMAIL_ADDRESS": "hermes@test.com",
+            "EMAIL_PASSWORD": "secret",
+            "EMAIL_IMAP_HOST": "imap.test.com",
+            "EMAIL_SMTP_HOST": "smtp.test.com",
+        }):
+            from gateway.platforms.email import EmailAdapter
+            adapter = EmailAdapter(PlatformConfig(enabled=True))
+        return adapter
+
+    def test_fresh_send_ignores_thread_context_entirely(self):
+        """Explicit subject verbatim (no Re:), no In-Reply-To/References,
+        even when the recipient has stale thread context."""
+        adapter = self._make_adapter()
+        adapter._thread_context["tdg@test.com"] = {
+            "subject": "Unrelated old conversation",
+            "message_id": "<stale@test.com>",
+        }
+
+        with patch("smtplib.SMTP") as mock_smtp:
+            mock_server = MagicMock()
+            mock_smtp.return_value = mock_server
+
+            adapter._send_email(
+                "tdg@test.com", "Brief body.", None,
+                metadata={"subject": "Intake Brief: Tool is down",
+                          "fresh": True})
+
+            send_call = mock_server.send_message.call_args[0][0]
+            self.assertEqual(send_call["Subject"], "Intake Brief: Tool is down")
+            self.assertIsNone(send_call["In-Reply-To"])
+            self.assertIsNone(send_call["References"])
+            self.assertEqual(send_call["Auto-Submitted"], "auto-replied")
+
+    def test_fresh_send_without_context_still_uses_explicit_subject(self):
+        adapter = self._make_adapter()
+
+        with patch("smtplib.SMTP") as mock_smtp:
+            mock_server = MagicMock()
+            mock_smtp.return_value = mock_server
+
+            adapter._send_email(
+                "tdg@test.com", "Escalation body.", None,
+                metadata={"subject": "Escalation (stop): Tool is down",
+                          "fresh": True})
+
+            send_call = mock_server.send_message.call_args[0][0]
+            self.assertEqual(send_call["Subject"],
+                             "Escalation (stop): Tool is down")
+            self.assertIsNone(send_call["In-Reply-To"])
+
+    def test_send_method_passes_metadata_to_smtp_path(self):
+        """The async send() entry point forwards metadata to _send_email."""
+        import asyncio
+        adapter = self._make_adapter()
+        adapter._thread_context["tdg@test.com"] = {
+            "subject": "Unrelated old conversation",
+            "message_id": "<stale@test.com>",
+        }
+
+        with patch("smtplib.SMTP") as mock_smtp:
+            mock_server = MagicMock()
+            mock_smtp.return_value = mock_server
+
+            result = asyncio.run(adapter.send(
+                "tdg@test.com", "Brief body.",
+                metadata={"subject": "Intake Brief: X", "fresh": True}))
+
+            self.assertTrue(result.success)
+            send_call = mock_server.send_message.call_args[0][0]
+            self.assertEqual(send_call["Subject"], "Intake Brief: X")
+            self.assertIsNone(send_call["In-Reply-To"])
+
+    def test_plain_reply_behavior_unchanged_without_metadata(self):
+        adapter = self._make_adapter()
+        adapter._thread_context["user@test.com"] = {
+            "subject": "Project question",
+            "message_id": "<original@test.com>",
+        }
+
+        with patch("smtplib.SMTP") as mock_smtp:
+            mock_server = MagicMock()
+            mock_smtp.return_value = mock_server
+
+            adapter._send_email("user@test.com", "Answer.", None)
+
+            send_call = mock_server.send_message.call_args[0][0]
+            self.assertEqual(send_call["Subject"], "Re: Project question")
+            self.assertEqual(send_call["In-Reply-To"], "<original@test.com>")
+
+
 class TestSendMethods(unittest.TestCase):
     """Test email send methods."""
 
