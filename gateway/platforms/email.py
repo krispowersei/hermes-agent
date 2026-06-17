@@ -24,6 +24,7 @@ import re
 import smtplib
 import ssl
 import uuid
+from pathlib import Path
 from email.header import decode_header
 from email.mime.multipart import MIMEMultipart
 from email.mime.text import MIMEText
@@ -263,15 +264,56 @@ class EmailAdapter(BasePlatformAdapter):
         extra = config.extra or {}
         self._skip_attachments = extra.get("skip_attachments", False)
 
+        # Wall-clock guard on a single inbox check. If a fetch wedges (a half-dead
+        # SSL socket can block past imaplib's own timeout), the poll loop abandons
+        # it after this many seconds and retries, instead of freezing intake (the
+        # 2026-06-17 incident: one stuck fetch froze the gateway for ~6h).
+        self._fetch_timeout = int(os.getenv("EMAIL_FETCH_TIMEOUT", "60"))
+
         # Track message IDs we've already processed to avoid duplicates
         self._seen_uids: set = set()
         self._seen_uids_max: int = 2000   # cap to prevent unbounded memory growth
         self._poll_task: Optional[asyncio.Task] = None
 
+        # UID high-water mark, persisted across restarts. IMAP UIDs are
+        # monotonic, so anything <= the mark is already handled. Persisting it
+        # means mail that arrives while the gateway is down (UID > mark) is still
+        # processed on restart, instead of being swept into connect()'s "skip
+        # existing" snapshot (which silently dropped outage-window mail). Gated on
+        # a state dir; absent one, the mark is in-memory only.
+        state_dir = os.getenv("EMAIL_STATE_DIR") or os.getenv("HERMES_HOME")
+        if state_dir:
+            safe = re.sub(r"[^A-Za-z0-9_.-]", "_", self._address) or "default"
+            self._state_path: Optional[Path] = (
+                Path(state_dir).expanduser() / f"email_last_uid_{safe}.txt")
+        else:
+            self._state_path = None
+        self._last_uid: int = self._load_last_uid()
+
         # Map chat_id (sender email) -> last subject + message-id for threading
         self._thread_context: Dict[str, Dict[str, str]] = {}
 
         logger.info("[Email] Adapter initialized for %s", self._address)
+
+    def _load_last_uid(self) -> int:
+        """Read the persisted UID high-water mark (0 if none / unreadable)."""
+        if not self._state_path or not self._state_path.exists():
+            return 0
+        try:
+            return int(self._state_path.read_text().strip() or 0)
+        except (ValueError, OSError):
+            return 0
+
+    def _save_last_uid(self, uid: int) -> None:
+        """Persist the UID high-water mark. Best-effort: a write failure must not
+        break polling (worst case is re-processing one message after a crash)."""
+        if not self._state_path:
+            return
+        try:
+            self._state_path.parent.mkdir(parents=True, exist_ok=True)
+            self._state_path.write_text(str(uid))
+        except OSError as e:
+            logger.warning("[Email] could not persist last UID: %s", e)
 
     def _trim_seen_uids(self) -> None:
         """Keep only the most recent UIDs to prevent unbounded memory growth.
@@ -300,16 +342,21 @@ class EmailAdapter(BasePlatformAdapter):
             imap = imaplib.IMAP4_SSL(self._imap_host, self._imap_port, timeout=30)
             imap.login(self._address, self._password)
             _send_imap_id(imap)
-            # Mark all existing messages as seen so we only process new ones
             imap.select("INBOX")
             status, data = imap.uid("search", None, "ALL")
+            all_uids = []
             if status == "OK" and data and data[0]:
-                for uid in data[0].split():
-                    self._seen_uids.add(uid)
-            # Keep only the most recent UIDs to prevent unbounded growth
-            self._trim_seen_uids()
+                all_uids = [int(u) for u in data[0].split()]
+            # First-ever run (no persisted mark): skip the existing backlog by
+            # resuming from the current max UID. On a RESTART the persisted mark
+            # is kept — so mail that arrived while we were down (UID > mark) is
+            # still processed, instead of being marked "existing" and dropped.
+            if self._last_uid == 0 and all_uids:
+                self._last_uid = max(all_uids)
+                self._save_last_uid(self._last_uid)
             imap.logout()
-            logger.info("[Email] IMAP connection test passed. %d existing messages skipped.", len(self._seen_uids))
+            logger.info("[Email] IMAP connection test passed. Resuming from UID > %d "
+                        "(%d in inbox).", self._last_uid, len(all_uids))
         except Exception as e:
             logger.error("[Email] IMAP connection failed: %s", e)
             return False
@@ -346,7 +393,12 @@ class EmailAdapter(BasePlatformAdapter):
         """Poll IMAP for new messages at regular intervals."""
         while self._running:
             try:
-                await self._check_inbox()
+                await asyncio.wait_for(self._check_inbox(),
+                                       timeout=self._fetch_timeout)
+            except asyncio.TimeoutError:
+                logger.error("[Email] inbox check exceeded %ss; abandoning and "
+                             "retrying (a wedged IMAP socket must not freeze intake)",
+                             self._fetch_timeout)
             except asyncio.CancelledError:
                 break
             except Exception as e:
@@ -376,9 +428,15 @@ class EmailAdapter(BasePlatformAdapter):
                     return results
 
                 for uid in data[0].split():
-                    if uid in self._seen_uids:
+                    uid_int = int(uid)
+                    # Skip within-session duplicates AND anything at/below the
+                    # persisted high-water mark (already handled before a restart).
+                    if uid in self._seen_uids or uid_int <= self._last_uid:
                         continue
                     self._seen_uids.add(uid)
+                    if uid_int > self._last_uid:
+                        self._last_uid = uid_int
+                        self._save_last_uid(self._last_uid)
                     # Trim periodically to prevent unbounded memory growth
                     if len(self._seen_uids) > self._seen_uids_max:
                         self._trim_seen_uids()

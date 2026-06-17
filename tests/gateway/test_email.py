@@ -856,8 +856,9 @@ class TestConnectDisconnect(unittest.TestCase):
 
             self.assertTrue(result)
             self.assertTrue(adapter._running)
-            # Should have skipped existing messages
-            self.assertEqual(len(adapter._seen_uids), 3)
+            # First run skips the existing backlog by recording the max UID as
+            # the high-water mark (was: bulk-fill _seen_uids).
+            self.assertEqual(adapter._last_uid, 3)
             # Cleanup
             adapter._running = False
             if adapter._poll_task:
@@ -1487,6 +1488,141 @@ class TestRawHeadersPassthrough(unittest.TestCase):
             captured_events[0].raw_message["headers"]["Return-Path"],
             "<user@test.com>",
         )
+
+
+class TestPollLoopResilience(unittest.TestCase):
+    """Fix A: a wedged inbox fetch must not permanently hang the poll loop."""
+
+    def _make_adapter(self):
+        from gateway.config import PlatformConfig
+        with patch.dict(os.environ, {
+            "EMAIL_ADDRESS": "hermes@test.com",
+            "EMAIL_PASSWORD": "secret",
+            "EMAIL_IMAP_HOST": "imap.test.com",
+            "EMAIL_SMTP_HOST": "smtp.test.com",
+        }):
+            from gateway.platforms.email import EmailAdapter
+            return EmailAdapter(PlatformConfig(enabled=True))
+
+    def test_poll_loop_survives_a_hung_inbox_check(self):
+        """A _check_inbox that never returns must be abandoned (timeout) so the
+        loop keeps polling — the 2026-06-17 wedge that froze intake for 6h."""
+        import asyncio
+        adapter = self._make_adapter()
+        attempts = {"n": 0}
+
+        async def hanging_check():
+            attempts["n"] += 1
+            await asyncio.sleep(10)  # simulate a wedged IMAP fetch
+
+        adapter._check_inbox = hanging_check
+        adapter._fetch_timeout = 0.01
+        adapter._poll_interval = 0
+        adapter._running = True
+
+        async def run_briefly():
+            task = asyncio.create_task(adapter._poll_loop())
+            for _ in range(20):
+                await asyncio.sleep(0.01)
+            adapter._running = False
+            task.cancel()
+            try:
+                await task
+            except asyncio.CancelledError:
+                pass
+
+        asyncio.run(run_briefly())
+        # Without the timeout guard the first hung check wedges the loop forever
+        # (attempts stuck at 1). With it, each is abandoned and polling continues.
+        self.assertGreaterEqual(attempts["n"], 2)
+
+
+class TestEmailHighWaterMark(unittest.TestCase):
+    """Fix B: outage-window mail must survive a restart (UID high-water-mark),
+    instead of being swept into connect()'s "mark all existing as seen" snapshot."""
+
+    def setUp(self):
+        import tempfile
+        self._tmp = tempfile.mkdtemp()
+
+    def tearDown(self):
+        import shutil
+        shutil.rmtree(self._tmp, ignore_errors=True)
+
+    def _make_adapter(self):
+        from gateway.config import PlatformConfig
+        with patch.dict(os.environ, {
+            "EMAIL_ADDRESS": "hermes@test.com",
+            "EMAIL_PASSWORD": "secret",
+            "EMAIL_IMAP_HOST": "imap.test.com",
+            "EMAIL_SMTP_HOST": "smtp.test.com",
+            "EMAIL_STATE_DIR": self._tmp,
+        }):
+            from gateway.platforms.email import EmailAdapter
+            return EmailAdapter(PlatformConfig(enabled=True))
+
+    def test_first_run_snapshots_high_water_mark(self):
+        """First connect (no saved mark) skips the existing backlog by recording the max UID."""
+        import asyncio
+        adapter = self._make_adapter()
+        self.assertEqual(adapter._last_uid, 0)
+        mock_imap = MagicMock()
+        mock_imap.uid.return_value = ("OK", [b"1 2 3"])
+        with patch("imaplib.IMAP4_SSL", return_value=mock_imap), \
+             patch("smtplib.SMTP", return_value=MagicMock()):
+            asyncio.run(adapter.connect())
+            adapter._running = False
+            if adapter._poll_task:
+                adapter._poll_task.cancel()
+        self.assertEqual(adapter._last_uid, 3)
+
+    def test_restart_preserves_mark_so_backed_up_mail_is_not_skipped(self):
+        """On restart the saved mark wins — connect must NOT advance it to the
+        current inbox max, or mail that arrived during downtime (UID > mark) is lost."""
+        import asyncio
+        adapter1 = self._make_adapter()
+        adapter1._save_last_uid(3)  # a prior run processed up to UID 3
+        adapter2 = self._make_adapter()
+        self.assertEqual(adapter2._last_uid, 3)  # loaded from disk
+        mock_imap = MagicMock()
+        mock_imap.uid.return_value = ("OK", [b"1 2 3 4 5"])  # 4,5 arrived while down
+        with patch("imaplib.IMAP4_SSL", return_value=mock_imap), \
+             patch("smtplib.SMTP", return_value=MagicMock()):
+            asyncio.run(adapter2.connect())
+            adapter2._running = False
+            if adapter2._poll_task:
+                adapter2._poll_task.cancel()
+        self.assertEqual(adapter2._last_uid, 3)  # preserved, NOT bumped to 5
+
+    def test_fetch_processes_backed_up_unseen_mail_above_mark(self):
+        """The Jade case: after a restart, an UNSEEN message above the mark is processed."""
+        adapter = self._make_adapter()
+        adapter._last_uid = 3  # restored from a prior run
+        raw = MIMEText("iCloud link here", "plain", "utf-8")
+        raw["From"] = "jade@example.com"
+        raw["Subject"] = "Files"
+        raw["Message-ID"] = "<jade@example.com>"
+        mock_imap = MagicMock()
+
+        def uid_handler(command, *args):
+            if command == "search":
+                return ("OK", [b"3 4"])  # 3 already processed, 4 = backed-up
+            if command == "fetch":
+                return ("OK", [(b"4", raw.as_bytes())])
+            return ("NO", [])
+
+        mock_imap.uid.side_effect = uid_handler
+        with patch("imaplib.IMAP4_SSL", return_value=mock_imap):
+            results = adapter._fetch_new_messages()
+        self.assertEqual(len(results), 1)
+        self.assertEqual(results[0]["sender_addr"], "jade@example.com")
+        self.assertEqual(adapter._last_uid, 4)
+
+    def test_high_water_mark_persists_across_instances(self):
+        adapter1 = self._make_adapter()
+        adapter1._save_last_uid(7)
+        adapter2 = self._make_adapter()
+        self.assertEqual(adapter2._last_uid, 7)
 
 
 if __name__ == "__main__":
